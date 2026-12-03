@@ -81,8 +81,12 @@ def _pull_iiko_to_local(restaurant_id):
     """
     tz = ZoneInfo(RESTAURANT_TZ)
     now = datetime.now(tz)
-    date_from = now.strftime("%Y-%m-%dT00:00:00.000")
-    date_to = (now + timedelta(days=SYNC_DAYS_AHEAD)).strftime("%Y-%m-%dT23:59:59.000")
+    window_start = now.replace(hour=0, minute=0, second=0, microsecond=0).replace(tzinfo=None)
+    window_end = (now + timedelta(days=SYNC_DAYS_AHEAD)).replace(
+        hour=23, minute=59, second=59, microsecond=0
+    ).replace(tzinfo=None)
+    date_from = window_start.strftime("%Y-%m-%dT%H:%M:%S.000")
+    date_to = window_end.strftime("%Y-%m-%dT%H:%M:%S.000")
 
     iiko_reserves = iiko_service.get_reserves_workload(restaurant_id, date_from, date_to)
     if not iiko_reserves:
@@ -91,19 +95,22 @@ def _pull_iiko_to_local(restaurant_id):
 
     stats = {"created": 0, "cancelled_local": 0, "cancelled_iiko": 0}
 
-    # Build a set of iiko reserve IDs we know about locally
+    # Only load linked locals inside the same window as the workload query.
+    # Checking every historical confirmed row via status_by_id causes 429s.
     local_rows = query_all(
         """
         SELECT id, iiko_reserve_id::text AS iiko_reserve_id, status,
                reservation_time, guests, iiko_creation_status
         FROM reservations
         WHERE restaurant_id = %s AND iiko_reserve_id IS NOT NULL
+          AND reservation_time >= %s AND reservation_time <= %s
         """,
-        (restaurant_id,),
+        (restaurant_id, window_start, window_end),
     )
     local_by_iiko_id = {r["iiko_reserve_id"]: r for r in local_rows}
 
     iiko_active_ids = set()
+    new_reserves = []
     for reserve in iiko_reserves:
         iiko_id = reserve.get("id")
         if not iiko_id:
@@ -162,23 +169,49 @@ def _pull_iiko_to_local(restaurant_id):
             # New in iiko, doesn't exist locally — but check for unlinked match first
             if _try_link_existing(restaurant_id, reserve):
                 stats["linked"] = stats.get("linked", 0) + 1
-            else:
-                if _create_local_from_iiko(restaurant_id, reserve):
+            elif iiko_status not in ("Cancelled", "Deleted"):
+                new_reserves.append(reserve)
+
+    # One batched status_by_id for all new reserves (phone / customer details).
+    # On batch failure, skip creates this cycle — do not fall back to N single calls.
+    if new_reserves:
+        new_ids = [r["id"] for r in new_reserves if r.get("id")]
+        try:
+            details = iiko_service.get_reserves_status(restaurant_id, new_ids)
+        except RuntimeError as e:
+            logger.error("Failed to batch-fetch details for new iiko reserves: %s", e)
+            details = None
+        if details is not None:
+            for reserve in new_reserves:
+                iiko_id = reserve.get("id")
+                # {} = use workload summary only; None would re-fetch per id
+                if _create_local_from_iiko(
+                    restaurant_id, reserve, status_data=details.get(iiko_id) or {}
+                ):
                     stats["created"] += 1
 
-    # Cancelled reserves disappear from workload entirely — check any confirmed local
-    # reservations linked to iiko that are missing from the workload response.
-    for iiko_id, local in local_by_iiko_id.items():
-        if local["status"] != "confirmed":
-            continue
-        if iiko_id in iiko_active_ids:
-            continue
-        # This reserve was not in the workload — check its actual status in iiko
+    # Cancelled reserves disappear from workload — check confirmed locals in-window
+    # that are missing, in one batched status_by_id call (not N individual calls).
+    missing_ids = [
+        iiko_id
+        for iiko_id, local in local_by_iiko_id.items()
+        if local["status"] == "confirmed" and iiko_id not in iiko_active_ids
+    ]
+    if missing_ids:
+        logger.info(
+            "Checking %s missing iiko reserves for restaurant %s via batched status_by_id",
+            len(missing_ids), restaurant_id,
+        )
         try:
-            status_data = iiko_service.get_reserve_status(restaurant_id, iiko_id)
+            missing_details = iiko_service.get_reserves_status(restaurant_id, missing_ids)
+        except RuntimeError as e:
+            logger.error("Failed to batch-check missing iiko reserves: %s", e)
+            missing_details = {}
+        for iiko_id in missing_ids:
+            status_data = missing_details.get(iiko_id)
             if not status_data:
                 continue
-            detail = (status_data or {}).get("reserve") or {}
+            detail = status_data.get("reserve") or {}
             is_deleted = status_data.get("isDeleted")
             iiko_status = detail.get("status", "")
             if is_deleted or iiko_status in ("Cancelled", "Deleted"):
@@ -195,8 +228,6 @@ def _pull_iiko_to_local(restaurant_id):
                 )
                 logger.info("Cancelled local reservation (iiko reserve %s missing/deleted from POS)", iiko_id)
                 stats["cancelled_local"] += 1
-        except Exception as e:
-            logger.error("Failed to check status of missing iiko reserve %s: %s", iiko_id, e)
 
     logger.info(
         "iiko->local pull for restaurant %s: created=%s linked=%s updated=%s "
@@ -255,8 +286,11 @@ def _try_link_existing(restaurant_id, iiko_reserve):
     return True
 
 
-def _create_local_from_iiko(restaurant_id, iiko_reserve):
-    """Create a local reservation from an iiko reserve."""
+def _create_local_from_iiko(restaurant_id, iiko_reserve, status_data=None):
+    """Create a local reservation from an iiko reserve.
+
+    status_data: optional pre-fetched status_by_id entry (avoids one API call per create).
+    """
     iiko_id = iiko_reserve.get("id")
     iiko_status = iiko_reserve.get("status", "")
 
@@ -264,9 +298,9 @@ def _create_local_from_iiko(restaurant_id, iiko_reserve):
     if iiko_status in ("Cancelled", "Deleted"):
         return False
 
-    # Get full details via status_by_id for phone number etc.
     # status_by_id returns {id, isDeleted, reserve: {customer, guestsCount, status, ...}, ...}
-    status_data = iiko_service.get_reserve_status(restaurant_id, iiko_id)
+    if status_data is None:
+        status_data = iiko_service.get_reserve_status(restaurant_id, iiko_id)
     detail = (status_data or {}).get("reserve") or {}
 
     # Also check status from detail

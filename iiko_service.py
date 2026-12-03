@@ -157,39 +157,64 @@ def _get_restaurant_iiko_config(restaurant_id: int) -> dict | None:
 # ── HTTP helper ──────────────────────────────────────────────────────────
 
 
+RATE_LIMIT_RETRIES = int(os.getenv("IIKO_RATE_LIMIT_RETRIES", "5"))
+RATE_LIMIT_PAUSE_SECONDS = float(os.getenv("IIKO_REQUEST_PAUSE_SECONDS", "1.0"))
+
+
 def _api_post(path: str, body: dict, auth: bool = True, token: str | None = None) -> dict:
-    """POST JSON to iiko API and return parsed response."""
+    """POST JSON to iiko API and return parsed response.
+
+    Retries on HTTP 429 with exponential backoff.
+    """
     url = IIKO_API_BASE + path
     headers = {"Content-Type": "application/json"}
     if auth and token:
         headers["Authorization"] = f"Bearer {token}"
 
-    try:
-        resp = requests.post(url, json=body, headers=headers, timeout=30)
-    except requests.RequestException as e:
-        logger.error("iiko API %s connection error: %s", path, e)
-        raise RuntimeError(f"iiko API connection error: {e}") from e
+    last_error = None
+    for attempt in range(1, RATE_LIMIT_RETRIES + 1):
+        try:
+            resp = requests.post(url, json=body, headers=headers, timeout=30)
+        except requests.RequestException as e:
+            logger.error("iiko API %s connection error: %s", path, e)
+            raise RuntimeError(f"iiko API connection error: {e}") from e
 
-    if path == RESERVE_CREATE_PATH:
-        _log_request(path, resp.status_code)
+        if path == RESERVE_CREATE_PATH:
+            _log_request(path, resp.status_code)
 
-    try:
-        data = resp.json()
-    except (json.JSONDecodeError, ValueError):
+        try:
+            data = resp.json() if resp.content else {}
+        except (json.JSONDecodeError, ValueError):
+            data = {}
+
+        if resp.status_code == 429:
+            error_desc = (data or {}).get("errorDescription") or resp.text or "Too many requests"
+            last_error = RuntimeError(f"iiko API {path} error 429: {error_desc}")
+            if attempt >= RATE_LIMIT_RETRIES:
+                logger.error("iiko API %s returned 429 after %s attempts: %s", path, attempt, data or resp.text)
+                raise last_error
+            wait = 15 * attempt
+            logger.warning(
+                "iiko rate limit on %s, retrying in %ss (%s/%s)",
+                path, wait, attempt, RATE_LIMIT_RETRIES,
+            )
+            time.sleep(wait)
+            continue
+
         if not resp.ok:
+            if not data:
+                if resp.status_code == 400:
+                    raise IikoBadRequest(f"iiko API {path} error 400: {resp.text}")
+                raise RuntimeError(f"iiko API error {resp.status_code}: {resp.text}")
+            logger.error("iiko API %s returned %s: %s", path, resp.status_code, data)
+            error_desc = data.get("errorDescription") or str(data)
             if resp.status_code == 400:
-                raise IikoBadRequest(f"iiko API {path} error 400: {resp.text}")
-            raise RuntimeError(f"iiko API error {resp.status_code}: {resp.text}")
-        return {}
+                raise IikoBadRequest(f"iiko API {path} error 400: {error_desc}")
+            raise RuntimeError(f"iiko API {path} error {resp.status_code}: {error_desc}")
 
-    if not resp.ok:
-        logger.error("iiko API %s returned %s: %s", path, resp.status_code, data)
-        error_desc = data.get("errorDescription") or str(data)
-        if resp.status_code == 400:
-            raise IikoBadRequest(f"iiko API {path} error 400: {error_desc}")
-        raise RuntimeError(f"iiko API {path} error {resp.status_code}: {error_desc}")
+        return data if isinstance(data, dict) else {}
 
-    return data
+    raise last_error or RuntimeError(f"iiko API {path} failed")
 
 
 def _authed_post(api_login: str, path: str, body: dict) -> dict:
@@ -278,12 +303,16 @@ def get_reserve_status(restaurant_id: int, iiko_reserve_id: str) -> dict | None:
 
 
 def get_reserves_status(restaurant_id: int, iiko_reserve_ids: list[str], batch_size: int = 50) -> dict[str, dict]:
-    """Full reserve details for many IDs, as {reserve_id: status_by_id entry}."""
+    """Full reserve details for many IDs, as {reserve_id: status_by_id entry}.
+
+    Batches IDs and pauses between batches to stay under iiko rate limits.
+    """
     config = _get_restaurant_iiko_config(restaurant_id)
     if not config or not iiko_reserve_ids:
         return {}
     out = {}
-    for i in range(0, len(iiko_reserve_ids), batch_size):
+    batches = list(range(0, len(iiko_reserve_ids), batch_size))
+    for batch_idx, i in enumerate(batches):
         data = _authed_post(config["iiko_api_login"], "/api/1/reserve/status_by_id", {
             "organizationId": config["iiko_organization_id"],
             "reserveIds": iiko_reserve_ids[i:i + batch_size],
@@ -291,6 +320,8 @@ def get_reserves_status(restaurant_id: int, iiko_reserve_ids: list[str], batch_s
         for entry in data.get("reserves", []):
             if entry.get("id"):
                 out[entry["id"]] = entry
+        if batch_idx < len(batches) - 1 and RATE_LIMIT_PAUSE_SECONDS > 0:
+            time.sleep(RATE_LIMIT_PAUSE_SECONDS)
     return out
 
 
